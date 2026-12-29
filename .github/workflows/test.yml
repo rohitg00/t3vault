@@ -1,0 +1,35 @@
+name: test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: ${{ matrix.os }}, Python ${{ matrix.version || 'of the system' }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The oldest Python supported. Its builds stop at Ubuntu 24.04.
+          - { os: ubuntu-24.04, version: "3.9", python: python }
+          - { os: ubuntu-latest, version: "3.x", python: python }
+          - { os: macos-latest, version: "3.x", python: python }
+          # The Python that ships with the macOS developer tools.
+          - { os: macos-latest, version: "", python: /usr/bin/python3 }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - if: matrix.version
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.version }}
+      - run: ${{ matrix.python }} --version
+      - run: ${{ matrix.python }} -m unittest discover -s tests -v

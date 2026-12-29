@@ -1,0 +1,13 @@
+__pycache__/
+*.pyc
+.DS_Store
+
+# A vault never belongs in a repository, this one included.
+.env
+.env.*
+*.env
+
+# Files that coding agents and editors write into a checkout.
+.claude/
+.cursor/
+CLAUDE.md
