@@ -1,0 +1,294 @@
+#!/usr/bin/python3
+"""t3vault: owner-only store for the API keys your T3 Code experiments use.
+
+Keys live in ~/.config/t3code-vault/.env, a dotenv file only you can read.
+No command prints a value: output is variable names and statuses.
+
+  t3vault set NAME [NAME ...]        paste each value at a hidden prompt
+  t3vault set NAME --from-file PATH  take the value from a file (or pipe it on stdin)
+  t3vault list                       show which keys are stored
+  t3vault check [NAME ...]           ask each provider whether its key works
+  t3vault rm NAME [NAME ...]         delete keys
+  t3vault run -- COMMAND ...         run COMMAND with the keys in its environment
+  t3vault path                       print the vault file path, for dotenv loaders
+
+T3VAULT_DIR overrides the vault directory.
+"""
+import argparse
+import fcntl
+import getpass
+import os
+import re
+import sys
+import urllib.error
+import urllib.request
+
+VAULT_DIR = os.environ.get("T3VAULT_DIR") or os.path.expanduser("~/.config/t3code-vault")
+VAULT = os.path.join(VAULT_DIR, ".env")
+
+NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+ASSIGN_RE = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=(.*)$")
+# Written unquoted, these read the same in shells, dotenv loaders and docker --env-file.
+PLAIN_VALUE_RE = re.compile(r"^[A-Za-z0-9_.+/=:@%,-]+$")
+
+HEADER = """\
+# API keys for experiments run from T3 Code. Owner-only. Never commit or print.
+# Manage with t3vault: set, list, check, rm. Load with `t3vault run -- <command>`,
+# `set -a; . "$(t3vault path)"; set +a`, or a dotenv loader pointed at this file.
+"""
+
+
+def bearer(value):
+    return {"Authorization": f"Bearer {value}"}
+
+
+# Read-only endpoints that refuse a request without a valid key, so HTTP 200 means the key works.
+CHECKS = {
+    "OPENAI_API_KEY": ("https://api.openai.com/v1/models", bearer),
+    "ANTHROPIC_API_KEY": (
+        "https://api.anthropic.com/v1/models?limit=1",
+        lambda value: {"x-api-key": value, "anthropic-version": "2023-06-01"},
+    ),
+    "GEMINI_API_KEY": (
+        "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1",
+        lambda value: {"x-goog-api-key": value},
+    ),
+    "OPENROUTER_API_KEY": ("https://openrouter.ai/api/v1/key", bearer),
+    "XAI_API_KEY": ("https://api.x.ai/v1/models", bearer),
+    "HF_TOKEN": ("https://huggingface.co/api/whoami-v2", bearer),
+    "GROQ_API_KEY": ("https://api.groq.com/openai/v1/models", bearer),
+    "MISTRAL_API_KEY": ("https://api.mistral.ai/v1/models", bearer),
+    "DEEPSEEK_API_KEY": ("https://api.deepseek.com/models", bearer),
+    "TOGETHER_API_KEY": ("https://api.together.xyz/v1/models", bearer),
+    "FIREWORKS_API_KEY": ("https://api.fireworks.ai/inference/v1/models", bearer),
+    "CEREBRAS_API_KEY": ("https://api.cerebras.ai/v1/models", bearer),
+}
+CHECKS["GOOGLE_API_KEY"] = CHECKS["GEMINI_API_KEY"]
+
+
+def write_vault(text):
+    temp = f"{VAULT}.{os.getpid()}.tmp"
+    descriptor = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp, VAULT)
+    except BaseException:
+        if os.path.exists(temp):
+            os.remove(temp)
+        raise
+
+
+def ensure_vault():
+    os.makedirs(VAULT_DIR, mode=0o700, exist_ok=True)
+    os.chmod(VAULT_DIR, 0o700)
+    if not os.path.exists(VAULT):
+        write_vault(HEADER)
+    os.chmod(VAULT, 0o600)
+
+
+def read_lines():
+    with open(VAULT, encoding="utf-8") as handle:
+        return handle.read().splitlines()
+
+
+def assigned_name(line):
+    match = ASSIGN_RE.match(line)
+    return match.group(1) if match else None
+
+
+def unquote(raw):
+    value = raw.strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+        return value[1:-1]
+    return re.sub(r"\s+#.*$", "", value)
+
+
+def entries():
+    found = {}
+    for line in read_lines():
+        match = ASSIGN_RE.match(line)
+        value = unquote(match.group(2)) if match else ""
+        if value:
+            found[match.group(1)] = value
+    return found
+
+
+def format_line(name, value):
+    return f"{name}={value}" if PLAIN_VALUE_RE.match(value) else f"{name}='{value}'"
+
+
+def rewrite(updates, removals=()):
+    dropped = set(updates) | set(removals)
+    # Two t3vault processes changing the vault at once would otherwise lose one change.
+    lock = os.open(VAULT_DIR, os.O_RDONLY)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        kept = [line for line in read_lines() if assigned_name(line) not in dropped]
+        while kept and not kept[-1].strip():
+            kept.pop()
+        kept += [format_line(name, value) for name, value in updates.items()]
+        write_vault("\n".join(kept) + "\n")
+    finally:
+        os.close(lock)
+
+
+def read_value(name, from_file):
+    if from_file:
+        try:
+            with open(from_file, encoding="utf-8") as handle:
+                return handle.read()
+        except OSError as error:
+            sys.exit(f"{from_file}: {error.strerror}")
+    if not sys.stdin.isatty():
+        return sys.stdin.read()
+    try:
+        return getpass.getpass(f"{name} (input hidden): ")
+    except EOFError:
+        print()
+        return ""
+
+
+def clean_value(name, raw):
+    """Undo common paste shapes: `export NAME=...`, `NAME=...`, surrounding quotes."""
+    value = raw.strip()
+    match = ASSIGN_RE.match(value)
+    if match and match.group(1) == name:
+        value = match.group(2).strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+        value = value[1:-1].strip()
+    if not value:
+        raise ValueError("the value is empty")
+    if any(ord(char) < 32 or ord(char) == 127 for char in value):
+        raise ValueError("the value contains a line break or control character")
+    if "'" in value:
+        raise ValueError("the value contains a single quote, which a dotenv file cannot hold safely")
+    return value
+
+
+def check(name, value):
+    """Return (works, detail); works is None when the key could not be judged."""
+    if name not in CHECKS:
+        return None, "not checked: no known read-only endpoint for this variable"
+    url, make_headers = CHECKS[name]
+    headers = {"User-Agent": "t3vault", **make_headers(value)}
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=15) as response:
+            status = response.status
+    except urllib.error.HTTPError as error:
+        status = error.code
+    except Exception as error:
+        return None, f"could not verify: {type(error).__name__}"
+    if status == 200:
+        return True, "works"
+    if status in (400, 401, 403):
+        return False, f"rejected by the provider (HTTP {status}): wrong, revoked, or not allowed to list models"
+    return None, f"could not verify: HTTP {status}"
+
+
+def command_check(names):
+    stored = entries()
+    if not (names or stored):
+        print("No keys yet. Add one with: t3vault set OPENAI_API_KEY")
+    failed = False
+    for name in names or sorted(stored):
+        if name not in stored:
+            print(f"{name}: not in the vault")
+            failed = True
+            continue
+        works, detail = check(name, stored[name])
+        failed = failed or works is False
+        print(f"{name}: {detail}")
+    return 1 if failed else 0
+
+
+def command_set(names, from_file):
+    if (from_file or not sys.stdin.isatty()) and len(names) != 1:
+        sys.exit("A file or piped value takes exactly one NAME.")
+    for name in names:
+        if not NAME_RE.match(name):
+            sys.exit(f"{name!r} is not a valid environment variable name.")
+    existing = entries()
+    stored = []
+    for name in names:
+        try:
+            value = clean_value(name, read_value(name, from_file))
+        except ValueError as error:
+            print(f"{name}: not stored, {error}")
+            continue
+        rewrite({name: value})
+        stored.append(name)
+        print(f"{name}: {'updated' if name in existing else 'added'}")
+    status = command_check(stored) if stored else 0
+    return status if len(stored) == len(names) else 1
+
+
+def command_rm(names):
+    stored = entries()
+    present = [name for name in names if name in stored]
+    if present:
+        rewrite({}, present)
+    for name in names:
+        print(f"{name}: {'removed' if name in stored else 'not in the vault'}")
+    return 0 if len(present) == len(names) else 1
+
+
+def command_list():
+    names = sorted(entries())
+    print(VAULT)
+    for name in names:
+        print(name)
+    if not names:
+        print("No keys yet. Add one with: t3vault set OPENAI_API_KEY")
+    return 0
+
+
+def command_run(command):
+    if command[:1] == ["--"]:
+        command = command[1:]
+    if not command:
+        sys.exit("Usage: t3vault run -- COMMAND ...")
+    try:
+        os.execvpe(command[0], command, {**os.environ, **entries()})
+    except FileNotFoundError:
+        print(f"{command[0]}: command not found", file=sys.stderr)
+        return 127
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        prog="t3vault", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    commands = parser.add_subparsers(dest="command", required=True)
+    set_parser = commands.add_parser("set")
+    set_parser.add_argument("names", nargs="+", metavar="NAME")
+    set_parser.add_argument("--from-file", metavar="PATH")
+    commands.add_parser("list")
+    commands.add_parser("check").add_argument("names", nargs="*", metavar="NAME")
+    commands.add_parser("rm").add_argument("names", nargs="+", metavar="NAME")
+    commands.add_parser("run").add_argument("argv", nargs=argparse.REMAINDER, metavar="COMMAND")
+    commands.add_parser("path")
+    arguments = parser.parse_args()
+
+    ensure_vault()
+    if arguments.command == "set":
+        return command_set(arguments.names, arguments.from_file)
+    if arguments.command == "list":
+        return command_list()
+    if arguments.command == "check":
+        return command_check(arguments.names)
+    if arguments.command == "rm":
+        return command_rm(arguments.names)
+    if arguments.command == "run":
+        return command_run(arguments.argv)
+    print(VAULT)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)
