@@ -275,6 +275,8 @@ def command_check(names):
 
 
 def command_set(names, from_file, check_after):
+    if sys.stdin is None and not from_file:
+        sys.exit("No standard input. Give the value with --from-file, or run this at a terminal.")
     if (from_file or not sys.stdin.isatty()) and len(names) != 1:
         sys.exit("A file or piped value takes exactly one NAME.")
     require_names(names)

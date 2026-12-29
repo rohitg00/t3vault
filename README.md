@@ -99,7 +99,9 @@ set -a; . "$(t3vault path)"; set +a          # a shell
 node --env-file="$(t3vault path)" app.js     # Node 20.6 or later
 ```
 
-Loading the file directly skips the `--only` limit and the name filter described below. A shell also runs any shell syntax in a file it sources, so source the vault only if t3vault wrote every line of it. Dotenv loaders do not expand values.
+Loading the file directly skips the `--only` limit and the name filter described below. A shell also runs any shell syntax in a file it sources, so source the vault only if t3vault wrote every line of it.
+
+Node's `--env-file` keeps each value as stored. Other loaders have their own rules: python-dotenv replaces `${NAME}` inside a value unless it is called with `interpolate=False`. Only `t3vault run` is sure to pass a value exactly as stored.
 
 ## Security model
 

@@ -238,6 +238,22 @@ class StorageTests(VaultCase):
         self.assertEqual(result.stdout, "DEMO_TOKEN: not stored, the value is not UTF-8 text\n")
         self.assertNotIn("Traceback", result.stderr)
 
+    def test_closed_standard_input_is_reported_in_one_line(self):
+        source = os.path.join(self.home, "key.txt")
+        with open(source, "w", encoding="utf-8") as handle:
+            handle.write(VALUE)
+
+        def with_input_closed(*arguments):
+            command = ["sh", "-c", 'exec "$0" "$@" <&-', sys.executable, str(SCRIPT), *arguments]
+            return subprocess.run(command, capture_output=True, text=True, env=self.env, timeout=120)
+
+        refused = with_input_closed("set", "DEMO_TOKEN", "--no-check")
+        message = "No standard input. Give the value with --from-file, or run this at a terminal.\n"
+        self.assertEqual((refused.returncode, refused.stderr), (1, message))
+        stored = with_input_closed("set", "DEMO_TOKEN", "--no-check", "--from-file", source)
+        self.assertEqual((stored.returncode, stored.stdout), (0, "DEMO_TOKEN: added\n"))
+        self.assertEqual(self.received("DEMO_TOKEN"), VALUE)
+
     def test_a_piped_value_takes_exactly_one_name(self):
         result = self.vault("set", "DEMO_TOKEN", "OTHER_TOKEN", stdin=VALUE)
         self.assertEqual(result.returncode, 1)
