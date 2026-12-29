@@ -134,6 +134,10 @@ python3 -m unittest discover -s tests
 
 The tests use a temporary home and vault directory and make no request to a provider, so they are safe to run on a machine with a real vault.
 
+## Sponsorship
+
+[GitHub Sponsors](https://github.com/sponsors/rohitg00) is the only funding channel. t3vault has no token, coin or wallet: see [SPONSORS.md](SPONSORS.md).
+
 ## License
 
 [MIT](LICENSE)
